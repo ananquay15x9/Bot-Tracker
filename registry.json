@@ -184,7 +184,8 @@
    "category": "MLS",
    "scrapers": [
     "crawler-3:scrapeProvidenceT",
-    "crawler-3:scrapeProvidenceThorns"
+    "crawler-3:scrapeProvidenceThorns",
+    "crawler-3:scrapeProvidenceConcerts"
    ]
   },
   {

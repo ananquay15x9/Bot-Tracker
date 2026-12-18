@@ -1415,7 +1415,7 @@ async function scrapeProvidenceT(browser) {
 }
 
 // Providence Park Thorns MAIN FUNCTION
-function formatDateThorns(dateStr) {
+function formatDateThorns(dateStr, defaultYear = String(THIS_YEAR)) {
     if (!dateStr || dateStr === 'TBA') return dateStr;
     dateStr = dateStr.replace(/,\s*$/, '').trim();
 
@@ -1425,12 +1425,13 @@ function formatDateThorns(dateStr) {
         'sep': '09', 'oct': '10', 'nov': '11', 'dec': '12'
     };
 
-    // Surgical match for "Mar 6"
-    const textMatch = dateStr.match(/([A-Za-z]+)\.?\s+(\d+)/);
+    // Match "Sep 24" or "Sep 24 2027"
+    const textMatch = dateStr.match(/([A-Za-z]+)\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?/);
     if (textMatch) {
         const month = monthMap[textMatch[1].toLowerCase().substring(0, 3)];
         const day = textMatch[2].padStart(2, '0');
-        if (month) return `${THIS_YEAR}-${month}-${day}`;
+        const year = textMatch[3] || defaultYear;
+        if (month) return `${year}-${month}-${day}`;
     }
     return dateStr;
 }
@@ -1553,7 +1554,7 @@ async function scrapeProvidenceThorns(browser) {
         console.log(`📋 Discovered ${rawMatches.length} raw Thorns home matches.`);
 
         for (const m of rawMatches) {
-            const cleanDate = formatDateThorns(m.rawDate);
+            const cleanDate = formatDateThorns(m.rawDate, TARGET_YEAR);
             if (!cleanDate) continue;
 
             const matchDateObj = new Date(`${cleanDate}T00:00:00`);
@@ -1579,6 +1580,83 @@ async function scrapeProvidenceThorns(browser) {
     return venueDataPThorns;
 }
 
+// PROVIDENCE PARK CONCERTS
+async function scrapeProvidenceConcerts(browser) {
+    const context = await browser.newContext({
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        viewport: { width: 1366, height: 768 }
+    });
+    const page = await context.newPage();
+    const venueData = [];
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const seen = new Set();
+
+    try {
+        console.log(`\n🚀 Scraping Providence Park Concerts...`);
+        await page.goto('https://www.timbers.com/providencepark/', {
+            waitUntil: 'domcontentloaded',
+            timeout: 30000
+        });
+
+        try {
+            const cookieBtn = page.locator('#onetrust-accept-btn-handler');
+            if (await cookieBtn.isVisible({ timeout: 4000 })) await cookieBtn.click();
+        } catch (e) {}
+
+        await page.waitForTimeout(2000);
+
+        const hrefs = await page.evaluate(() => {
+            return Array.from(document.querySelectorAll('a[href*="seatgeek.com"][href*="/concert/"]'))
+                .map(a => a.href);
+        });
+
+        for (const href of hrefs) {
+            // Skip placeholder deposit links like /tbd-tickets/
+            if (/\/tbd-tickets\//i.test(href)) continue;
+
+            // Example: https://seatgeek.com/fall-out-boy-tickets/portland-oregon-providence-park-2027-08-26-5-30-pm/concert/18738316
+            const match = href.match(/seatgeek\.com\/([^/]+)-tickets\/.*?-(\d{4}-\d{2}-\d{2})-(\d{1,2})(?:-(\d{2}))?-(am|pm)\/concert\//i);
+            if (!match) continue;
+
+            const rawArtist = match[1].replace(/-/g, ' ');
+            const title = toTitleCase(rawArtist);
+            const cleanDate = match[2]; // YYYY-MM-DD
+
+            const [y, mo, d] = cleanDate.split('-').map(Number);
+            if (new Date(y, mo - 1, d) < today) continue;
+
+            const hour = match[3];
+            const min = match[4] || '00';
+            const ampm = match[5].toUpperCase();
+            const cleanTime = `${hour}:${min}${ampm}`;
+
+            const dedupeKey = `${cleanDate}|${title}`;
+            if (seen.has(dedupeKey)) continue;
+            seen.add(dedupeKey);
+
+            venueData.push({
+                venue: 'Providence Park',
+                title,
+                date: cleanDate,
+                time: cleanTime,
+                type: 'Concert'
+            });
+
+            console.log(`✅ Kept: ${title} on ${cleanDate} (${cleanTime}) [Concert]`);
+        }
+
+        console.log(`🏁 Providence Park Concerts: ${venueData.length} concerts kept.`);
+    } catch (err) {
+        console.error("❌ Providence Park Concerts Failed:", err.message);
+    } finally {
+        await page.close();
+        await context.close();
+    }
+
+    return venueData;
+}
+
 // SHELL ENERGY STADIUM MAIN FUNCTION
 function formatDateSD(dateStr) {
     if (!dateStr || dateStr === 'TBA') return dateStr;
@@ -1587,11 +1665,12 @@ function formatDateSD(dateStr) {
         'may': '05', 'jun': '06', 'jul': '07', 'aug': '08',
         'sep': '09', 'oct': '10', 'nov': '11', 'dec': '12'
     };
-    const match = dateStr.match(/([A-Za-z]+)\.?\s+(\d+)/i);
+    const match = dateStr.match(/([A-Za-z]+)\.?\s+(\d{1,2})(?:,?\s+(\d{4}))?/i);
     if (match) {
         const month = monthMap[match[1].toLowerCase().substring(0, 3)];
         const day = match[2].padStart(2, '0');
-        return `${THIS_YEAR}-${month}-${day}`;
+        const year = match[3] || seasonYearFor(parseInt(month, 10), parseInt(day, 10));
+        if (month) return `${year}-${month}-${day}`;
     }
     return dateStr;
 }
@@ -1702,7 +1781,6 @@ async function scrapeShellDynamo(browser)  {
 function formatDateDash(dateStr) {
     if (!dateStr || dateStr === 'TBA') return dateStr;
 
-
     const cleanDate = dateStr.split(',').slice(1).join(',').trim().split('\n')[0].trim();
 
     const monthMap = {
@@ -1711,11 +1789,12 @@ function formatDateDash(dateStr) {
         'sep': '09', 'oct': '10', 'nov': '11', 'dec': '12'
     };
 
-    const match = cleanDate.match(/([A-Za-z]+)\s+(\d+)/i);
+    const match = cleanDate.match(/([A-Za-z]+)\s+(\d{1,2})(?:,?\s+(\d{4}))?/i);
     if (match) {
         const month = monthMap[match[1].toLowerCase().substring(0, 3)];
         const day = match[2].padStart(2, '0');
-        return `${THIS_YEAR}-${month}-${day}`;
+        const year = match[3] || seasonYearFor(parseInt(month, 10), parseInt(day, 10));
+        if (month) return `${year}-${month}-${day}`;
     }
     return dateStr;
 }
@@ -1731,51 +1810,103 @@ function formatTimeDash(timeStr) {
     return clean;
 }
 
-async function scrapeShellDash(browser)  {
-    const context = await browser.newContext();
+async function scrapeShellDash(browser) {
+    const context = await browser.newContext({
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        viewport: { width: 1366, height: 768 }
+    });
     const page = await context.newPage();
-
     const venueData = [];
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
 
     try {
         console.log("Navigating to Dash Schedule...");
-        await page.goto('https://www.houstondynamofc.com/houstondash/schedule/', { waitUntil: 'domcontentloaded' });
-
+        await page.goto('https://www.houstondynamofc.com/houstondash/schedule/', {
+            waitUntil: 'domcontentloaded',
+            timeout: 30000
+        });
 
         try {
-            await page.waitForSelector('#onetrust-accept-btn-handler', { timeout: 10000 });
-            await page.evaluate(() => document.querySelector('#onetrust-accept-btn-handler')?.click());
-            console.log("Cookies accepted.");
-        } catch (e) { console.log("Cookie modal not found."); }
+            const cookieBtn = page.locator('#onetrust-accept-btn-handler');
+            if (await cookieBtn.isVisible({ timeout: 4000 })) await cookieBtn.click();
+        } catch (e) {}
 
-        const rows = await page.evaluate(() => {
+        await page.waitForTimeout(2500);
+
+        const rawMatches = await page.evaluate(() => {
+            const monthMap = {
+                JANUARY: '01', FEBRUARY: '02', MARCH: '03', APRIL: '04',
+                MAY: '05', JUNE: '06', JULY: '07', AUGUST: '08',
+                SEPTEMBER: '09', OCTOBER: '10', NOVEMBER: '11', DECEMBER: '12'
+            };
+
+            const lines = document.body.innerText
+                .split('\n')
+                .map(l => l.trim())
+                .filter(Boolean);
+
             const results = [];
-            const trs = Array.from(document.querySelectorAll('tbody tr'));
+            let currentYear = null;
+            let currentMonth = null;
 
-            trs.slice(1).forEach(row => {
-                const cells = row.querySelectorAll('td');
-                if (cells.length < 7) return;
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i];
 
-                const dateRaw = cells[0].innerText.trim();
-                const opponentRaw = cells[1].innerText.trim();
-                const stadium = cells[2].innerText.trim();
-                const kickoff = cells[6].innerText.trim();
+                // Track active month/year header, e.g. "FEBRUARY 2027"
+                const mh = line.match(/^(JANUARY|FEBRUARY|MARCH|APRIL|MAY|JUNE|JULY|AUGUST|SEPTEMBER|OCTOBER|NOVEMBER|DECEMBER)\s+(\d{4})$/i);
+                if (mh) {
+                    currentMonth = monthMap[mh[1].toUpperCase()];
+                    currentYear = mh[2];
+                    continue;
+                }
 
+                // Match game line: "HOMEBoston Legacy FC" or "HOME Racing Louisville FC"
+                if (currentMonth && currentYear && /^HOME/i.test(line)) {
+                    const opponent = line.replace(/^HOME\s*/i, '').trim();
+                    const detailLine = lines[i + 1] || '';
 
-                if (stadium.includes("Shell Energy Stadium")) {
+                    // Only keep Shell Energy Stadium home games
+                    if (!/shell energy stadium/i.test(detailLine)) continue;
+
+                    // Day number is usually 2 lines above ("13", "SAT", "HOMEBoston Legacy FC")
+                    let day = null;
+                    if (i >= 2 && /^\d{1,2}$/.test(lines[i - 2])) {
+                        day = lines[i - 2].padStart(2, '0');
+                    } else if (i >= 1 && /^\d{1,2}$/.test(lines[i - 1])) {
+                        day = lines[i - 1].padStart(2, '0');
+                    }
+                    if (!day) continue;
+
+                    // Time from "2:00 PM CT · Shell Energy Stadium · NWSL+"
+                    const tm = detailLine.match(/\b(\d{1,2}:\d{2}\s*(?:AM|PM))\b/i);
+                    const time = tm
+                        ? tm[1].replace(/\s+/g, '').toUpperCase()
+                        : 'TBA';
+
                     results.push({
-                        title: opponentRaw,
-                        date: dateRaw,
-                        time: kickoff
+                        title: `Houston Dash vs. ${opponent}`,
+                        date: `${currentYear}-${currentMonth}-${day}`,
+                        time
                     });
                 }
-            });
+            }
+
             return results;
         });
 
-        for (const r of rows) {
+        const seen = new Set();
+        for (const r of rawMatches) {
+            const [y, mo, d] = r.date.split('-').map(Number);
+            if (new Date(y, mo - 1, d) < today) continue;
+
+            const cleanTitle = r.title.replace(/\s+/g, ' ').trim();
+            const key = `${r.date}|${cleanTitle}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+
             let type = 'Other';
-            const t = r.title.toLowerCase();
+            const t = cleanTitle.toLowerCase();
 
             if (t.includes('dash')) type = 'NWSL';
             else if (t.includes('dynamo')) type = 'MLS';
@@ -1783,18 +1914,22 @@ async function scrapeShellDash(browser)  {
 
             venueData.push({
                 venue: 'Shell Energy Stadium',
-                title: r.title.replace(/\s+/g, ' ').trim(),
-                date: formatDateDash(r.date),
-                time: formatTimeDash(r.time),
+                title: cleanTitle,
+                date: r.date,
+                time: r.time,
                 type: type
             });
+            console.log(`✅ Kept: ${cleanTitle} on ${r.date} (${r.time}) [${type}]`);
         }
 
-        console.log(`Success! Pulling ${venueData.length} home games.`);
+        console.log(`Success! Pulling ${venueData.length} Dash home games.`);
+    } catch (e) {
+        console.log("Shell Energy Stadium Dash failed:", e.message);
+    } finally {
+        await page.close();
+        await context.close();
+    }
 
-        } catch (e) { console.log("Shell Energy Stadium Dash failed: ", e); }
-    await page.close();
-    await context.close();
     return venueData;
 }
 
@@ -2308,6 +2443,7 @@ async function scrapeDSG(browser) {
         //scrapeMizzouE(browser),
         scrapeProvidenceT(browser),
         scrapeProvidenceThorns(browser),
+        scrapeProvidenceConcerts(browser),
         scrapeShellDynamo(browser),
         scrapeShellDash(browser),
         scrapeSubaruUnion(browser),
@@ -2316,8 +2452,7 @@ async function scrapeDSG(browser) {
     ]);
 
     // flatten the array
-    const allData = results.flat();allData
-    const allEvents = dedupeEvents(results.flat());
+    const allData = dedupeEvents(results.flat());
 
     const uniqueData = [];
     const seenGlobal = new Set();
