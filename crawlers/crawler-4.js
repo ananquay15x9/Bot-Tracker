@@ -204,14 +204,20 @@ async function scrapeEnmarket(browser) {
         console.log("⏳ Waiting for Enmarket event listings...");
         await page.waitForSelector('li[data-id], div[class*="sc-451c8dd0-2"]', { timeout: 15000 });
 
-        try {
-            const loadMoreBtn = page.locator('button[data-testid="event-list-load-more"]');
-            while (await loadMoreBtn.isVisible({ timeout: 2000 })) {
-                await loadMoreBtn.scrollIntoViewIfNeeded();
-                await loadMoreBtn.click();
-                await page.waitForTimeout(1500);
-            }
-        } catch (e) {}
+        // Keep clicking "More Events" until all listings are loaded
+        let prevCount = 0;
+        for (let i = 0; i < 15; i++) {
+            const currentCount = await page.locator('li[data-id], div[class*="sc-451c8dd0-2"]').count();
+            const moreBtn = page.locator('button:has-text("More Events"), button[data-testid="event-list-load-more"]').first();
+
+            if (!(await moreBtn.isVisible({ timeout: 2500 }).catch(() => false))) break;
+            if (currentCount === prevCount && i > 0) break; // safety stop if click didn't load more
+
+            prevCount = currentCount;
+            await moreBtn.scrollIntoViewIfNeeded().catch(() => {});
+            await moreBtn.click();
+            await page.waitForTimeout(1800);
+        }
 
         const eventItems = await page.locator('li[data-id], div[class*="sc-451c8dd0-2"]').all();
         console.log(`📋 Found ${eventItems.length} Enmarket items on the grid.`);
