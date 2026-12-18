@@ -686,6 +686,50 @@ function formatTimeMMB(rawTime) {
     return formatted;
 }
 
+function normalizeMatchKey(ev) {
+    // Normalize venue + date + opponent so "CHICAGO ST." and "CHICAGO STATE" match
+    const venue = (ev.venue || '').toLowerCase().trim();
+    const date = (ev.date || '').trim();
+
+    let title = (ev.title || '').toUpperCase()
+        .replace(/MIZZOU\s+(MEN'?S|WOMEN'?S)\s+BASKETBALL/g, '')
+        .replace(/\bMISSOURI\b/g, '')
+        .replace(/\bVS\.?\b/g, '')
+        .replace(/\(SCRIMMAGE\)/g, '')
+        .replace(/\bST\./g, 'STATE')
+        .replace(/[^A-Z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    return `${venue}|${date}|${title}`;
+}
+
+function dedupeEvents(events) {
+    const map = new Map();
+
+    for (const ev of events) {
+        const key = normalizeMatchKey(ev);
+        const existing = map.get(key);
+
+        if (!existing) {
+            map.set(key, ev);
+            continue;
+        }
+
+        // If we already have a duplicate for the same venue/date/opponent:
+        // Prefer the one with a real time over TBA
+        const existingIsTBA = !existing.time || existing.time.toUpperCase() === 'TBA';
+        const currentIsTBA = !ev.time || ev.time.toUpperCase() === 'TBA';
+
+        if (existingIsTBA && !currentIsTBA) {
+            map.set(key, ev);
+        }
+        // Otherwise keep the existing one (which already has a time, or was added first)
+    }
+
+    return Array.from(map.values());
+}
+
 // MIZZOU ARENA MEN BASKETBALL MAIN FUNCTION
 async function scrapeMizzouMB(browser) {
     const context = await browser.newContext({
@@ -1401,6 +1445,7 @@ function formatTimeThorns(timeStr) {
 }
 
 async function scrapeProvidenceThorns(browser) {
+    const TARGET_YEAR = '2027';
     const context = await browser.newContext({
         userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
         viewport: { width: 1366, height: 768 }
@@ -1411,10 +1456,10 @@ async function scrapeProvidenceThorns(browser) {
     today.setHours(0, 0, 0, 0);
 
     try {
-        console.log(`\n🚀 Scraping Providence Park...`);
-        await page.goto('https://www.thorns.com/schedule', { 
+        console.log(`\n🚀 Scraping Providence Park (Thorns ${TARGET_YEAR})...`);
+        await page.goto(`https://www.thorns.com/${TARGET_YEAR}-schedule`, {
             waitUntil: 'domcontentloaded',
-            timeout: 30000 
+            timeout: 30000
         });
 
         try {
@@ -1442,91 +1487,88 @@ async function scrapeProvidenceThorns(browser) {
         });
         await page.waitForTimeout(1500);
 
-
-        const rawMatches = await page.evaluate(() => {
+        const rawMatches = await page.evaluate((year) => {
             const results = [];
-            const items = document.querySelectorAll('.schedule-collection-item, .match-row');
+            const items = document.querySelectorAll('.schedule-collection-item');
+
+            const parseOpponentFromImg = (img) => {
+                if (!img) return 'Opponent TBD';
+                const alt = (img.getAttribute('alt') || '').trim();
+                if (alt) return alt;
+
+                const src = img.getAttribute('src') || '';
+                if (!src) return 'Opponent TBD';
+
+                const file = decodeURIComponent(src.split('/').pop().split('?')[0]);
+                const cleaned = file
+                    .replace(/^[a-f0-9]+_/i, '')                       // strip Webflow hash prefix
+                    .replace(/\.(webp|png|jpg|jpeg|svg)$/i, '')        // strip extension
+                    .replace(/[-_]+/g, ' ')                            // underscores/dashes to spaces
+                    .replace(/\b(white|black|color|logo|badge|crest|wordmark|schedule|inclusion)\b/gi, '')
+                    .replace(/\s+/g, ' ')
+                    .trim();
+
+                return cleaned || 'Opponent TBD';
+            };
 
             items.forEach(card => {
-                // 1. Location check
-                const locationRow = card.querySelector('.match-detail-row.location');
-                const locationText = locationRow ? locationRow.innerText.toUpperCase() : "";
+                // 1. Home / Providence Park check
+                const homeLabel = (card.querySelector('.home-label')?.textContent || '').trim().toUpperCase();
+                const locationText = (card.querySelector('.match-detail-row.location')?.textContent || '').trim().toUpperCase();
 
-                const isHome = locationText.includes('PROVIDENCE PARK') || 
-                               (locationText.includes('PORTLAND, OR') && !locationText.includes('HARRISON'));
-
+                const isHome = homeLabel === 'HOME' || locationText.includes('PROVIDENCE PARK');
                 if (!isHome) return;
 
-                // 2. Teams extraction
-                const teamHeaders = Array.from(card.querySelectorAll('.teams-names .team h4, .teams-names h4'))
-                    .map(h => h.innerText.trim());
+                // 2. Opponent from logo image filename
+                const oppImg = card.querySelector('.teams-names.schedule img');
+                const awayTeam = parseOpponentFromImg(oppImg);
 
-                let homeTeam = "Thorns";
-                let awayTeam = "Opponent TBD";
+                // 3. Date & Time from bold paragraphs inside .match-date.schedule
+                const pTags = Array.from(
+                    card.querySelectorAll('.match-date.schedule > p.uppercase-paragraph.bold')
+                )
+                    .map(p => (p.textContent || '').replace(/\s+/g, ' ').trim())
+                    .filter(Boolean);
 
-                if (teamHeaders.length >= 2) {
-                    homeTeam = teamHeaders[0];
-                    awayTeam = teamHeaders[1];
-                } else if (teamHeaders.length === 1) {
-                    awayTeam = teamHeaders[0];
+                const rawDate = pTags[0] ? `${pTags[0]} ${year}` : '';
+                const rawTimeText = pTags[1] || '';
+
+                let cleanTime = 'TBA';
+                const ampmMatch = rawTimeText.match(/\b(\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)(?:\s+(?:PST|PDT|EST|EDT|CST|CDT|MST|MDT|PT|ET|CT|MT))?)\b/i);
+                if (ampmMatch) {
+                    cleanTime = ampmMatch[1]
+                        .replace(/\./g, '')
+                        .replace(/\s+/g, ' ')
+                        .replace(/\s*(AM|PM)\b/i, '$1')
+                        .trim()
+                        .toUpperCase();
                 }
 
-                // 3. Date & time extraction
-                const dateRow = card.querySelector('.match-detail-row.date:not(.header)');
-                let rawDate = "";
-                let rawTime = "TBA";
-
-                if (dateRow) {
-                    const pTags = Array.from(dateRow.querySelectorAll('p'))
-                        .map(p => p.innerText.trim())
-                        .filter(txt => txt && txt !== '|');
-                    
-                    if (pTags.length >= 1) rawDate = pTags[0]; // e.g. "Sep 13"
-                    if (pTags.length >= 2) rawTime = pTags[1]; // e.g. "4:00 pm"
-                }
-
-                if (rawDate) {
-                    results.push({
-                        homeTeam,
-                        awayTeam,
-                        rawDate,
-                        rawTime
-                    });
-                }
+                results.push({ awayTeam, rawDate, cleanTime });
             });
 
             return results;
-        });
+        }, TARGET_YEAR);
 
-        console.log(`📋 Discovered ${rawMatches.length} raw home matches. Normalizing...`);
-        const seenMatches = new Set();
+        console.log(`📋 Discovered ${rawMatches.length} raw Thorns home matches.`);
 
         for (const m of rawMatches) {
-            const cleanDate = formatDate(m.rawDate);
-            const cleanTime = formatTime(m.rawTime);
+            const cleanDate = formatDateThorns(m.rawDate);
+            if (!cleanDate) continue;
 
-            const title = `PORTLAND THORNS FC VS. ${m.awayTeam.toUpperCase()}`;
-            const dedupeKey = `${cleanDate}-${title}`;
-
-            if (seenMatches.has(dedupeKey)) continue;
-            seenMatches.add(dedupeKey);
-
-            // Skip past matches
-            if (cleanDate !== 'TBA' && new Date(cleanDate) < today) {
-                continue;
-            }
+            const matchDateObj = new Date(`${cleanDate}T00:00:00`);
+            if (matchDateObj < today) continue;
 
             venueDataPThorns.push({
                 venue: 'Providence Park',
-                title: title,
+                title: `Portland Thorns vs. ${m.awayTeam}`,
                 date: cleanDate,
-                time: cleanTime,
+                time: m.cleanTime,
                 type: 'NWSL'
             });
-
-            console.log(`✅ Kept: ${title} on ${cleanDate} (${cleanTime}) [NWSL]`);
         }
 
+        console.log(`🏁 Providence Park Thorns: ${venueDataPThorns.length} home matches kept.`);
     } catch (err) {
         console.error("❌ Providence Park Thorns Failed:", err.message);
     } finally {
@@ -2172,7 +2214,7 @@ async function scrapeDSG(browser) {
     console.log("🚀 Navigating to DSG Park Azure Portal...");
     
     try {
-        await page.goto('https://dsgpark.azurewebsites.net/misc/upcoming-events', { 
+        await page.goto('https://dsgpark.azurewebsites.net/stadium-info/upcoming-events', { 
             waitUntil: 'domcontentloaded', 
             timeout: 60000 
         });
@@ -2199,25 +2241,39 @@ async function scrapeDSG(browser) {
         });
 
         const rawEvents = await page.evaluate(() => {
-            const events = [];
-            const products = document.querySelectorAll('.product');
-            products.forEach(item => {
-                const titleLink = item.querySelector('h3 a.text-dark');
-                const dateSpan = item.querySelector('span.text-gray-500.text-sm');
-                if (titleLink && dateSpan) {
-                    const fullText = dateSpan.innerText;
-                    if (fullText.includes('•')) {
-                        const parts = fullText.split('•').map(p => p.trim());
-                        events.push({
-                            title: titleLink.innerText.trim(),
-                            rawDate: parts[1],
-                            rawTime: parts[2]
-                        });
-                    }
-                }
-            });
-            return events;
+        const events = [];
+        const cards = document.querySelectorAll('.dsg-event-details');
+        cards.forEach(item => {
+            const titleLink = item.querySelector('h3 a.text-dark');
+            const dateEl = item.querySelector('.dsg-event-date');
+            const timeEl = item.querySelector('.dsg-event-time');
+
+            if (titleLink && dateEl) {
+                const rawDate = (dateEl.textContent || '')
+                    .replace(/^[A-Za-z]{3},\s*/i, '') // strip leading "Sat, "
+                    .replace(/\s+/g, ' ')
+                    .trim();
+
+                const rawTimeText = (timeEl?.textContent || '').replace(/\s+/g, ' ').trim();
+                const ampmMatch = rawTimeText.match(/\b(\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)(?:\s+(?:MST|MDT|EST|EDT|CST|CDT|PST|PDT|ET|CT|MT|PT))?)\b/i);
+                const cleanTime = ampmMatch
+                    ? ampmMatch[1]
+                        .replace(/\./g, '')
+                        .replace(/\s+/g, ' ')
+                        .replace(/\s*(AM|PM)\b/i, '$1')
+                        .trim()
+                        .toUpperCase()
+                    : 'TBA';
+
+                events.push({
+                    title: (titleLink.textContent || '').trim(),
+                    rawDate,
+                    rawTime: cleanTime
+                });
+            }
         });
+        return events;
+    });
 
         venueData = rawEvents.map(ev => ({
             venue: "Dicks Sporting Goods Park",
@@ -2261,6 +2317,7 @@ async function scrapeDSG(browser) {
 
     // flatten the array
     const allData = results.flat();allData
+    const allEvents = dedupeEvents(results.flat());
 
     const uniqueData = [];
     const seenGlobal = new Set();
