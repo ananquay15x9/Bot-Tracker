@@ -218,6 +218,38 @@ function parseAuburnDate(rawDateStr, fallbackMonth = '') {
     return formatDate(cleaned);
 }
 
+
+// OpenWithRetry Helper
+async function openWithRetry(browser, url, waitMs = 2500) {
+    const context = await browser.newContext({
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        locale: 'en-US',
+        viewport: { width: 1280, height: 800 },
+        extraHTTPHeaders: {
+            'Accept-Language': 'en-US,en;q=0.9'
+        }
+    });
+    const page = await context.newPage();
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+            const res = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+            if (res && res.status() >= 400) {
+                throw new Error(`HTTP ${res.status()}`);
+            }
+            if (waitMs) await page.waitForTimeout(waitMs);
+            return { context, page };
+        } catch (e) {
+            if (attempt === 2) {
+                await context.close();
+                throw e;
+            }
+            console.log(`${url} attempt ${attempt} failed (${e.message}), retrying in 3s...`);
+            await page.waitForTimeout(3000);
+        }
+    }
+}
+
 //========================================
 // CATEGORIZATION FUNCTIONS
 
@@ -439,14 +471,32 @@ async function scrapeJPJ(browser) {
 
                 // 5. Time Extraction (Preserves "6:00 PM EST")
                 let cleanTime = "TBA";
-                const timeLabel = row.locator('.schedule-event-item-result__label, strong:has-text("PM"), strong:has-text("AM")').first();
-                if (await timeLabel.count() > 0) {
-                    const timeText = (await timeLabel.innerText()).trim();
-                    const match = timeText.match(/(\d{1,2}(?::\d{2})?\s*(?:AM|PM|am|pm)(?:\s+[A-Z]{2,4})?)/i);
-                    if (match) {
-                        cleanTime = match[1].replace(/\s+/g, ' ').toUpperCase();
-                    }
-                }
+                const rawTimeText = await row.evaluate(el => {
+                    const labels = Array.from(
+                        el.querySelectorAll('.schedule-event-item-result__label, .schedule-event-item-result strong, .schedule-event-item-result')
+                    ).map(node => node.textContent || '');
+                    const combined = labels.join(' ').trim();
+                    return combined || (el.textContent || '');
+                });
+
+                const ampmMatch = rawTimeText.match(/\b(\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)(?:\s+(?:EST|EDT|CST|CDT|MST|MDT|PST|PDT|ET|CT|MT|PT))?)\b/i);
+                const milMatch = rawTimeText.match(/\b(\d{1,2}):(\d{2})(?:\s+(EST|EDT|CST|CDT|MST|MDT|PST|PDT|ET|CT|MT|PT))?\b/i);
+
+                if (ampmMatch) {
+	                 cleanTime = ampmMatch[1]
+	                     .replace(/\./g, '')
+	                     .replace(/\s+/g, ' ')
+	                     .replace(/\s*(AM|PM)\b/i, '$1')
+	                     .trim()
+	                     .toUpperCase();
+	             } else if (milMatch) {
+	                 let hour = parseInt(milMatch[1], 10);
+	                 const min = milMatch[2];
+	                 const tz = milMatch[3] ? ` ${milMatch[3].toUpperCase()}` : '';
+	                 const suffix = hour >= 12 ? 'PM' : 'AM';
+	                 hour = hour % 12 || 12;
+	                 cleanTime = `${hour}:${min}${suffix}${tz}`;
+	             }
 
                 // Filter past events
                 if (cleanDate !== "TBA" && new Date(cleanDate) < today) {
@@ -569,9 +619,30 @@ async function scrapeVT(browser) {
                             const btnText = await event.locator('.schedule-calendar-event__button').innerText();
                             const eventType = categorizeVT(btnText, opponent);
 
-                            let finalTime = "TBA";
-                            const timeMatch = btnText.match(/(\d{1,2}(?::\d{2})?\s*(?:PM|AM))/i);
-                            if (timeMatch) finalTime = timeMatch[1];
+                           let finalTime = "TBA";
+                           const timeLoc = event.locator('.schedule-calendar-event-time').first();
+                           const rawTimeText = (await timeLoc.count() > 0)
+                               ? ((await timeLoc.textContent()) || '').trim()
+                               : btnText;
+
+                           const ampmMatch = rawTimeText.match(/\b(\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)(?:\s+(?:EST|EDT|CST|CDT|MST|MDT|PST|PDT|ET|CT|MT|PT))?)\b/i);
+                           const milMatch = rawTimeText.match(/\b(\d{1,2}):(\d{2})(?:\s+(EST|EDT|CST|CDT|MST|MDT|PST|PDT|ET|CT|MT|PT))?\b/i);
+
+                           if (ampmMatch) {
+                               finalTime = ampmMatch[1]
+                                   .replace(/\./g, '')
+                                   .replace(/\s+/g, ' ')
+                                   .replace(/\s*(AM|PM)\b/i, '$1')
+                                   .trim()
+                                   .toUpperCase();
+                           } else if (milMatch) {
+                               let hour = parseInt(milMatch[1], 10);
+                               const min = milMatch[2];
+                               const tz = milMatch[3] ? ` ${milMatch[3].toUpperCase()}` : '';
+                               const suffix = hour >= 12 ? 'PM' : 'AM';
+                               hour = hour % 12 || 12;
+                               finalTime = `${hour}:${min}${suffix}${tz}`;
+                           }
 
                             venueData.push({
                                 venue: 'Virginia Tech - Cassell Coliseum',
@@ -614,142 +685,106 @@ function formatBJCTitle(str) {
 }
 
 async function scrapeBJC(browser) {
-    const page = await browser.newPage();
+    let context;
     const venueData = [];
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
     try {
-        console.log(`\n🚀 Scraping Bryce Jordan Center (BJC)...`);
-        await page.goto('https://bjc.psu.edu/events', { waitUntil: 'domcontentloaded', timeout: 30000 });
+        const opened = await openWithRetry(browser, 'https://bjc.psu.edu/events', 2500);
+        context = opened.context;
+        const page = opened.page;
+        console.log(`\nScraping Penn State: Bryce Jordan Center...`);
 
-        await page.addStyleTag({ content: '.satisfi_btn, .satisfi_container, #satisfi_chat_container, #transcend-consent-manager { display: none !important; }' });
-        await page.waitForSelector('.eventItem', { timeout: 15000 });
+        await page.waitForSelector('.eventItem, .entry, article', { timeout: 15000 }).catch(() => {});
 
-        try {
-            await page.waitForFunction(() => {
-                const btn = document.querySelector('#loadMoreEvents');
-                return !btn || (!btn.disabled && window.getComputedStyle(btn).display !== 'none');
-            }, null, { timeout: 15000 });
-        } catch (e) {
-            if (e.name !== 'TimeoutError') throw e;
-            console.log('   ⚠️ BJC: "View More" did not become available; continuing with loaded events.');
+        //Click "View More"
+        for (let i = 0; i < 15; i++) {
+        	const loadMoreBtn = page.locator('#loadMoreEvents');
+        	if (await loadMoreBtn.count() === 0 || !(await loadMoreBtn.isVisible().catch(() => false))) break;
+    	    const prevCount = await page.locator('.eventItem, .entry, article').count();
+    	    await loadMoreBtn.scrollIntoViewIfNeeded().catch(() => {});
+    	    await loadMoreBtn.click({ timeout: 5000 }).catch(() => {});
+    	    await page.waitForTimeout(1500);
+    	    
+    	    const newCount = await page.locator('.eventItem, .entry, article').count();
+    	    if (newCount <= prevCount) break;
         }
+        const cards = await page.locator('.eventItem, .entry, article').all();
+        console.log(`Found ${cards.length} BJC event cards.`);
 
-        // Click "View More" (#loadMoreEvents) until it disappears
-        let failedClicks = 0;
-        for (let i = 0; i < 100; i++) {
-            const btnVisible = await page.evaluate(() => {
-                const btn = document.querySelector('#loadMoreEvents');
-                if (!btn || btn.disabled) return false;
-                const style = window.getComputedStyle(btn);
-                return style.display !== 'none' && style.visibility !== 'hidden' && btn.offsetParent !== null;
-            });
+        const seen = new Set();
+        const now = new Date();
+        const nowYear = now.getFullYear();
 
-            if (!btnVisible) {
-                console.log('   ↪︎ BJC: "View More" button disappeared, all events loaded.');
-                break;
-            }
-
-            const beforeCount = await page.locator('.eventItem').count();
-            await page.locator('#loadMoreEvents').scrollIntoViewIfNeeded().catch(() => {});
-            await page.evaluate(() => document.querySelector('#loadMoreEvents')?.click());
-
+        for (const card of cards) {
             try {
-                await page.waitForFunction(
-                    n => document.querySelectorAll('.eventItem').length > n,
-                    beforeCount,
-                    { timeout: 12000 }
-                );
-                failedClicks = 0;
-            } catch {
-                failedClicks++;
-                if (failedClicks >= 3) break;
-            }
-            await page.waitForTimeout(600);
-        }
+                const titleLoc = card.locator('h3.title a, h3').first();
+                if (await titleLoc.count() === 0) continue;
 
-        const rawEvents = await page.evaluate(() => {
-            const results = [];
-            const cards = document.querySelectorAll('.eventItem');
+                const eventTitle = (await titleLoc.innerText()).replace(/\s+/g, ' ').trim();
+                if (!eventTitle) continue;
 
-            cards.forEach(card => {
-                const titleEl = card.querySelector('h3.title a, h3.title');
-                const tagEl = card.querySelector('h4.tagline');
-                const imgEl = card.querySelector('.thumb img');
-                const ticketEl = card.querySelector('a.tickets');
+                const { month, day, yearRaw, imgSrc, detailHref } = await card.evaluate(el => ({
+                    month: (el.querySelector('.m-date__month')?.innerText || '').replace('.', '').trim(),
+                    day: (el.querySelector('.m-date__day')?.innerText || '').replace(',', '').trim(),
+                    yearRaw: (el.querySelector('.m-date__year')?.innerText || '').trim(),
+                    imgSrc: el.querySelector('.thumb img')?.getAttribute('src') || '',
+                    detailHref: el.querySelector('h3.title a, a.more')?.getAttribute('href') || ''
+                }));
+                const yearMatch = yearRaw.match(/\d{4}/);
+                const year = yearMatch ? yearMatch[0] : '';
 
-                const monthEl = card.querySelector('.m-date__month');
-                const dayEl = card.querySelector('.m-date__day');
-                const yearEl = card.querySelector('.m-date__year');
-                const hourEl = card.querySelector('.m-date__hour');
-
-                const title = titleEl ? titleEl.innerText.trim() : "";
-                const tagline = tagEl ? tagEl.innerText.trim() : "";
-                const imgSrc = imgEl ? (imgEl.getAttribute('src') || "") : "";
-                const ticketHref = ticketEl ? (ticketEl.getAttribute('href') || "") : "";
-
-                const month = monthEl ? monthEl.innerText.trim() : "";
-                const day = dayEl ? dayEl.innerText.trim() : "";
-                const year = yearEl ? yearEl.innerText.replace(/,/g, '').trim() : "";
-                const hour = hourEl ? hourEl.innerText.replace(/[·•]/g, '').trim() : "";
-
-                if (title) {
-                    results.push({ title, tagline, imgSrc, ticketHref, month, day, year, hour });
+                let dateStr = '';
+                if (month && day) {
+                    let parsed = new Date(`${month} ${day}, ${year || nowYear}`);
+                    if (!isNaN(parsed)) {
+                        if (!year && parsed < new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)) {
+                            parsed = new Date(`${month} ${day}, ${nowYear + 1}`);
+                        }
+                        dateStr = parsed.toISOString().slice(0, 10);
+                    }
                 }
-            });
+                if (!dateStr) continue;
 
-            return results;
-        });
+                let timeStr = '';
+                if (detailHref) {
+                    const detailUrl = detailHref.startsWith('http') ? detailHref : `https://bjc.psu.edu${detailHref}`;
+                    const dp = await context.newPage();
+                    try {
+                        await dp.goto(detailUrl, { waitUntil: 'domcontentloaded', timeout: 10000 });
+                        const bodyText = await dp.locator('body').innerText({ timeout: 5000 }).catch(() => '');
+                        const timeMatch = bodyText.match(/(?:event time|show time|start time|time|show)[:\s]+(\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?))/i)
+                            || bodyText.match(/\b(\d{1,2}:\d{2}\s*(?:a\.?m\.?|p\.?m\.?))\b/i);
+                        if (timeMatch) {
+                            timeStr = timeMatch[1].replace(/\./g, '').replace(/\s+/g, '').toUpperCase();
+                        }
+                    } catch (e) {
+                        // leave empty if detail page times out
+                    } finally {
+                        await dp.close().catch(() => {});
+                    }
+                }
 
-        console.log(`📋 Found ${rawEvents.length} total BJC event cards.`);
-        const seenEvents = new Set();
+                const key = `${eventTitle}|${dateStr}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
 
-        for (const ev of rawEvents) {
-            let finalTitle = formatBJCTitle(ev.title);
+                const eventType = categorizeBJC(eventTitle, '', imgSrc, detailHref);
+                console.log(`Pulling: ${eventTitle} (${dateStr} ${timeStr || 'TBA'}) as ${eventType}`);
 
-            // Append tagline only if it adds new context (avoid duplicating "Penn State vs IU Indy")
-            if (ev.tagline && !finalTitle.toLowerCase().includes(ev.tagline.toLowerCase()) && !ev.tagline.toLowerCase().includes(finalTitle.toLowerCase())) {
-                finalTitle = `${finalTitle} - ${formatBJCTitle(ev.tagline)}`;
+                venueData.push({
+                    venue: 'Penn State: Bryce Jordan Center',
+                    title: eventTitle,
+                    date: dateStr,
+                    time: timeStr || 'TBA',
+                    type: eventType
+                });
+            } catch (e) {
+                console.log(`Error parsing BJC card: ${e.message}`);
             }
-
-            let cleanDate = "TBA";
-            if (ev.month && ev.day) {
-                const yr = /^\d{4}$/.test(ev.year) ? ev.year : yearForText(`${ev.month} ${ev.day}`);
-                cleanDate = formatDate(`${ev.month} ${ev.day} ${yr}`);
-            }
-
-            let cleanTime = "TBA";
-            if (ev.hour) {
-                const timeMatch = ev.hour.match(/(\d{1,2}(?::\d{2})?\s*(?:AM|PM))/i);
-                if (timeMatch) cleanTime = formatTime(timeMatch[1]);
-            }
-
-            if (cleanDate !== "TBA") {
-                const [cy, cm, cd] = cleanDate.split('-').map(Number);
-                if (new Date(cy, cm - 1, cd) < today) continue;
-            }
-
-            const dedupeKey = `${cleanDate}-${cleanTime}-${finalTitle}`;
-            if (seenEvents.has(dedupeKey)) continue;
-            seenEvents.add(dedupeKey);
-
-            const eventType = categorizeBJC(ev.title, ev.tagline, ev.imgSrc, ev.ticketHref);
-
-            venueData.push({
-                venue: 'Penn State: Bryce Jordan Center',
-                title: finalTitle,
-                date: cleanDate,
-                time: cleanTime,
-                type: eventType
-            });
-
-            console.log(`✅ Kept: ${finalTitle} on ${cleanDate} (${cleanTime}) [${eventType}]`);
         }
     } catch (e) {
-        console.log(`❌ Bryce Jordan Center failed: ${e.message}`);
+        console.log(`BJC failed: ${e.message}`);
     } finally {
-        await page.close();
+        if (context) await context.close();
     }
     return venueData;
 }
