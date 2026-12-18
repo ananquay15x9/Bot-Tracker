@@ -260,6 +260,37 @@ async function setupTranscendKiller(page) {
     });
 }
 
+// Varnish venues
+async function openWithRetry(browser, url, waitMs = 2500) {
+    const context = await browser.newContext({
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        locale: 'en-US',
+        viewport: { width: 1280, height: 800 },
+        extraHTTPHeaders: {
+            'Accept-Language': 'en-US,en;q=0.9'
+        }
+    });
+    const page = await context.newPage();
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+            const res = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+            if (res && res.status() >= 400) {
+                throw new Error(`HTTP ${res.status()}`);
+            }
+            if (waitMs) await page.waitForTimeout(waitMs);
+            return { context, page };
+        } catch (e) {
+            if (attempt === 2) {
+                await context.close();
+                throw e;
+            }
+            console.log(`${url} attempt ${attempt} failed (${e.message}), retrying in 3s...`);
+            await page.waitForTimeout(3000);
+        }
+    }
+}
+
 //========================================
 // CATEGORIZATION FUNCTIONS
 
@@ -301,6 +332,7 @@ function categorizeEnterprise(title, description) {
 
 function categorizeGoHeels(title) {
     const titleLower = title.toLowerCase();
+    
     if (titleLower.includes('unc vs') || titleLower.includes('tar heels') || titleLower.includes('acc tournament') || titleLower.includes('tournament') || titleLower.includes('scrimmage')) {
         return 'NCAA MB';
     }
@@ -434,6 +466,131 @@ function categorizeSMG(text) {
 
 // ======================================================================================
 // VENUE SCRAPER FUNCTIONS
+// Enterprise Center Main Function
+async function getBluesHomeTimes() {
+    const timeMap = {};
+    try {
+        const res = await fetch('https://api-web.nhle.com/v1/club-schedule-season/STL/20262027');
+        if (!res.ok) return timeMap;
+        const data = await res.json();
+        for (const g of data.games || []) {
+            if (g.homeTeam?.abbrev !== 'STL' || !g.gameDate || !g.startTimeUTC) continue;
+            const dt = new Date(g.startTimeUTC);
+            const t = dt.toLocaleTimeString('en-US', {
+                timeZone: 'America/Chicago',
+                hour: 'numeric',
+                minute: '2-digit',
+                hour12: true
+            }).replace(' ', '');
+            timeMap[g.gameDate] = t; // e.g. '2026-12-27': '4:00PM'
+        }
+    } catch (e) {
+        console.log(`Could not fetch Blues schedule times: ${e.message}`);
+    }
+    return timeMap;
+}
+
+async function scrapeEnterprise(browser) {
+    const context = await browser.newContext({
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        locale: 'en-US',
+        viewport: { width: 1280, height: 800 },
+        extraHTTPHeaders: {
+            'Accept-Language': 'en-US,en;q=0.9'
+        }
+    });
+    const page = await context.newPage();
+    const venueData = [];
+    try {
+        const nhlTimes = await getBluesHomeTimes();
+
+        for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+                const res = await page.goto('https://www.enterprisecenter.com/events', { waitUntil: 'domcontentloaded', timeout: 30000 });
+                if (res && res.status() >= 400) {
+                    throw new Error(`HTTP ${res.status()}`);
+                }
+                await page.waitForTimeout(2500);
+                break;
+            } catch (e) {
+                if (attempt === 2) throw e;
+                console.log(`Enterprise attempt ${attempt} failed (${e.message}), retrying in 3s...`);
+                await page.waitForTimeout(3000);
+            }
+        }
+
+        // Click #loadMoreEvents until card count stops growing
+        let prevCount = 0;
+        for (let i = 0; i < 15; i++) {
+            const cardsNow = await page.locator('.eventItem, .entry, article').count();
+            const loadMoreBtn = page.locator('#loadMoreEvents');
+            const isVisible = await loadMoreBtn.isVisible().catch(() => false);
+            const isDisabled = isVisible ? await loadMoreBtn.getAttribute('disabled').catch(() => null) : true;
+
+            if (!isVisible || isDisabled || (i > 0 && cardsNow === prevCount)) break;
+
+            prevCount = cardsNow;
+            await loadMoreBtn.scrollIntoViewIfNeeded().catch(() => {});
+            await loadMoreBtn.click().catch(() => {});
+            await page.waitForTimeout(2000);
+        }
+
+        const cards = await page.locator('.eventItem, .entry, article').all();
+        console.log(`Found ${cards.length} Enterprise Center event cards.`);
+
+        const seen = new Set();
+        const now = new Date();
+        const nowYear = now.getFullYear();
+
+        for (const card of cards) {
+            try {
+                const titleLoc = card.locator('.info-hidden h3, h3').first();
+                if (await titleLoc.count() === 0) continue;
+
+                const eventTitle = (await titleLoc.innerText()).trim();
+                const month = (await card.locator('.date .m').first().innerText().catch(() => '')).replace('.', '').trim();
+                const day = (await card.locator('.date .d').first().innerText().catch(() => '')).trim();
+                const yearRaw = (await card.locator('.date .y').first().innerText().catch(() => '')).trim();
+                const yearMatch = yearRaw.match(/\d{4}/);
+                const year = yearMatch ? yearMatch[0] : '';
+
+                let dateStr = '';
+                if (month && day) {
+                    let parsed = new Date(`${month} ${day}, ${year || nowYear}`);
+                    if (!isNaN(parsed)) {
+                        if (!year && parsed < new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)) {
+                            parsed = new Date(`${month} ${day}, ${nowYear + 1}`);
+                        }
+                        dateStr = parsed.toISOString().slice(0, 10);
+                    }
+                }
+
+                const timeStr = (dateStr && nhlTimes[dateStr]) ? nhlTimes[dateStr] : '';
+                const key = `${eventTitle}|${dateStr}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+
+                const eventType = categorizeEnterprise(eventTitle, '');
+                console.log(`Pulling: ${eventTitle} (${dateStr} ${timeStr || '-'}) as ${eventType}`);
+
+                venueData.push({
+                    venue: 'Enterprise Center',
+                    title: eventTitle,
+                    date: dateStr,
+                    time: timeStr,
+                    type: eventType
+                });
+            } catch (e) {
+                console.log(`Error parsing Enterprise card: ${e.message}`);
+            }
+        }
+    } catch (e) {
+        console.log(`Enterprise failed: ${e.message}`);
+    } finally {
+        await page.close();
+    }
+    return venueData;
+}
 
 // Capital One Main Function
 async function scrapeCapitalOne(browser) {
@@ -443,150 +600,85 @@ async function scrapeCapitalOne(browser) {
         await page.goto('https://www.capitalonearena.com/events', { waitUntil: 'domcontentloaded', timeout: 30000 });
         console.log(`\nScraping Capital One Arena...`);
 
-        try { await page.getByRole('button', { name: 'Accept All' }).click({ timeout: 4000 }); } catch(e) {}
+        // Click #loadMoreEvents until card count stops growing
+        let prevCount = 0;
+        for (let i = 0; i < 15; i++) {
+            const cardsNow = await page.locator('.eventItem, .entry, article').count();
+            const loadMoreBtn = page.locator('#loadMoreEvents');
+            const isVisible = await loadMoreBtn.isVisible().catch(() => false);
+            const isDisabled = isVisible ? await loadMoreBtn.getAttribute('disabled').catch(() => null) : true;
 
-        while (await page.getByRole('button', { name: 'More Events' }).isVisible()) {
-            await page.getByRole('button', { name: 'More Events' }).click();
-            await page.waitForTimeout(1000);
+            if (!isVisible || isDisabled || (i > 0 && cardsNow === prevCount)) break;
+
+            prevCount = cardsNow;
+            await loadMoreBtn.scrollIntoViewIfNeeded().catch(() => {});
+            await loadMoreBtn.click().catch(() => {});
+            await page.waitForTimeout(2000);
         }
 
-        const eventItems = await page.locator('.info.clearfix').all();
-        const eventsToScrape = [];
+        const cards = await page.locator('.eventItem, .entry, article').all();
+        console.log(`Found ${cards.length} Capital One event cards.`);
 
-        for (const item of eventItems) {
-            const titleLocator = item.locator('h3.title a');
-            const url = await titleLocator.getAttribute('href');
-            const rawTitle = await titleLocator.innerText();
-            const dateText = await item.locator('.date').innerText();
+        const seen = new Set();
 
-            eventsToScrape.push({
-                url: url.startsWith('http') ? url : `https://www.capitalonearena.com${url}`,
-                rawTitle,
-                dateText
-            });
-        }
-
-        console.log(`Collected ${eventsToScrape.length} Capital One event links. Deep scraping...`);
-
-        for (const event of eventsToScrape) {
+        for (const card of cards) {
             try {
-                await page.goto(event.url, { waitUntil: 'domcontentloaded', timeout: 20000 });
+                const titleLoc = card.locator('h3.title a').first();
+                if (await titleLoc.count() === 0) continue;
 
-                let eventDescription = "";
-                const descLocator = page.locator('.description_inner');
-                if (await descLocator.count() > 0) {
-                    eventDescription = await descLocator.textContent();
-                }
+                const eventTitle = (await titleLoc.innerText()).trim();
+                const detailHref = (await titleLoc.getAttribute('href')) || '';
+                const detailUrl = detailHref.startsWith('http')
+                    ? detailHref
+                    : `https://www.capitalonearena.com${detailHref}`;
 
-                const cleanTitle = event.rawTitle.trim().replace(/\s+/g, ' ');
-                const eventType = categorizeCapitalOne(cleanTitle, eventDescription);
+                const month = (await card.locator('.m-date__month').first().innerText().catch(() => '')).replace('.', '').trim();
+                const day = (await card.locator('.m-date__day').first().innerText().catch(() => '')).trim();
+                const year = (await card.locator('.m-date__year').first().innerText().catch(() => '')).replace(',', '').trim();
 
-                console.log(`Pulling: ${cleanTitle} as ${eventType}`);
-
-                const { title, date, time } = normalizeData(event.dateText, cleanTitle);
-                const formattedDate = formatDate(date);
-                const dates = expandDateRange(formattedDate);
-
-                for (const singleDate of dates) {
-                    venueData.push({
-                        venue: 'Capital One Arena',
-                        title,
-                        date: singleDate,
-                        time: formatTime(time),
-                        type: eventType
-                    });
-                }
-            } catch (e) { console.log(`Capital One subpage failed: ${e.message.substring(0, 45)}`); }
-        }
-    } catch (e) { console.log(`Capital One Arena failed: ${e.message}`); }
-    await page.close();
-    return venueData;
-}
-
-
-
-// EC Main Function
-async function scrapeEnterprise(browser) {
-    const page = await browser.newPage();
-    const venueData = [];
-    try {
-        await page.goto('https://www.enterprisecenter.com/events', { waitUntil: 'domcontentloaded', timeout: 30000 });
-        console.log(`\nScraping Enterprise Center...`);
-
-        await page.waitForSelector('#eventsList .event-entry', { timeout: 15000 });
-
-        try {
-            while (true) {
-                const loadMoreVisible = await page.isVisible('#loadMoreEvents');
-                if (!loadMoreVisible) break;
-
-                const beforeCount = await page.locator('#eventsList .event-entry').count();
-                await page.locator('#loadMoreEvents').scrollIntoViewIfNeeded();
-                await page.locator('#loadMoreEvents').click();
-                await page.waitForTimeout(1500);
-
-                const afterCount = await page.locator('#eventsList .event-entry').count();
-                if (afterCount <= beforeCount) break;
-            }
-        } catch (e) {}
-
-        const infoLinks = await page.locator('#eventsList a.more').all();
-        const urlsToVisit = [];
-
-        for (const link of infoLinks) {
-            const href = await link.getAttribute('href');
-            if (href) {
-                urlsToVisit.push(href.startsWith('http') ? href : `https://www.enterprisecenter.com${href}`);
-            }
-        }
-
-        const uniqueUrls = [...new Set(urlsToVisit)];
-
-        for (const detailUrl of uniqueUrls) {
-            try {
-                await page.goto(detailUrl, { waitUntil: 'domcontentloaded', timeout: 20000 });
-                const eventTitle = await page.locator('h1').first().innerText();
-
-                let eventDescription = "";
-                const descLocator = page.locator('.collapse-wrapper');
-                if (await descLocator.count() > 0) {
-                    try {
-                        const readMoreBtn = page.locator('span.readmore');
-                        if (await readMoreBtn.isVisible()) {
-                            await readMoreBtn.click();
-                            await page.waitForTimeout(300);
-                        }
-                        eventDescription = await descLocator.textContent();
-                    } catch (e) {}
-                }
-
-                const eventType = categorizeEnterprise(eventTitle, eventDescription);
-                console.log(`Pulling: ${eventTitle.trim()} as ${eventType}`);
-
-                const showtimes = await page.locator('.showings_list li.entry').all();
-                for (const show of showtimes) {
-                    const dateText = await show.locator('.date').innerText();
-                    const timeText = await show.locator('.time').innerText();
-                    const rawDateAndTime = `${dateText.trim()} ${timeText.trim()}`;
-
-                    const { title, date, time } = normalizeData(rawDateAndTime, eventTitle.trim());
-                    const formattedDate = formatDate(date);
-                    const dates = expandDateRange(formattedDate);
-
-                    for (const singleDate of dates) {
-                        venueData.push({
-                            venue: 'Enterprise Center',
-                            title,
-                            date: singleDate,
-                            time: formatTime(time),
-                            type: eventType
-                        });
+                let dateStr = '';
+                if (month && day && year) {
+                    const parsed = new Date(`${month} ${day}, ${year}`);
+                    if (!isNaN(parsed)) {
+                        dateStr = parsed.toISOString().slice(0, 10);
                     }
                 }
-            } catch (e) { console.log(`Error scraping Enterprise event detail: ${e.message.substring(0, 45)}`); }
+
+                let rawTime = (await card.locator('.meta .start').first().innerText().catch(() => '')).trim();
+                if (!rawTime) {
+                    rawTime = (await card.locator('.date .time').first().innerText().catch(() => '')).replace('/', '').trim();
+                }
+
+                let timeStr = '';
+                const tMatch = rawTime.match(/(\d{1,2})(?::(\d{2}))?\s*(AM|PM)/i);
+                if (tMatch) {
+                    const [, hr, min = '00', ampm] = tMatch;
+                    timeStr = `${hr}:${min}${ampm.toUpperCase()}`;
+                }
+
+                const key = `${eventTitle}|${dateStr}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+
+                // Keep your existing categorization helper here
+                const eventType = categorizeCapitalOne(eventTitle);
+                console.log(`Pulling ${eventTitle} (${dateStr} ${timeStr || '-'}) as ${eventType}`);
+
+                // Swap keys to match what the rest of your crawler expects
+                venueData.push({
+                    title: eventTitle,
+                    date: dateStr,
+                    time: timeStr,
+                    type: eventType,
+                    url: detailUrl
+                });
+            } catch (e) {
+                console.log(`Error parsing Capital One card: ${e.message}`);
+            }
         }
-    } catch (e) { console.log(`Enterprise failed: ${e.message}`); }
-    await page.close();
+    } finally {
+        await page.close();
+    }
     return venueData;
 }
 
@@ -694,14 +786,15 @@ async function scrapeGoHeels(browser) {
 
 // Grand Casino Arena Main Function
 async function scrapeGrandCasino(browser) {
-    const page = await browser.newPage();
+    let context;
     const venueData = [];
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
     try {
+    	const opened = await openWithRetry(browser, 'https://www.grandcasinoarena.com/events');
+        context = opened.context;
+        const page = opened.page;
         console.log(`\nScraping Grand Casino Arena...`);
-        await page.goto('https://www.grandcasinoarena.com/events', { waitUntil: 'domcontentloaded', timeout: 30000 });
+     	const today = new Date();
+    	today.setHours(0, 0, 0, 0);
 
         // Click "Load More" until the button is gone (that's the end of the list).
         const gcLinkSelector = 'h3.title a, .info h3 a';
@@ -847,18 +940,20 @@ async function scrapeGrandCasino(browser) {
     } catch (e) {
         console.log(`Grand Casino Arena failed: ${e.message}`);
     } finally {
-        await page.close();
+        if (context) await context.close();
     }
     return venueData;
 }
 
 // KFC Yum Center Main Function
 async function scrapeKFC(browser) {
-    const page = await browser.newPage();
+    let context;
     const venueData = [];
     try {
-        await page.goto('https://www.kfcyumcenter.com/events', { waitUntil: 'domcontentloaded', timeout: 30000 });
-        console.log(`\nScraping KFC Yum Center...`);
+        const opened = await openWithRetry(browser, 'https://www.kfcyumcenter.com/events');
+        context = opened.context;
+        const page = opened.page;
+        console.log(`\nScraping KFC Yum! Center...`);
 
         try {
             const loadMoreBtn = page.locator('#loadMoreEvents');
@@ -941,8 +1036,11 @@ async function scrapeKFC(browser) {
                 console.log(`Pulling: ${eventTitle} [${eventType}]`);
             } catch (e) { console.log(`Error scraping KFC detail: ${e.message.substring(0, 45)}`); }
         }
-    } catch (e) { console.log(`KFC failed: ${e.message}`); }
-    await page.close();
+    } catch (e) { 
+    	console.log(`KFC failed: ${e.message}`); 
+    } finally {
+    	if (context) await context.close();
+    }
     return venueData;
 }
 
@@ -1229,86 +1327,117 @@ async function scrapeCanadaLifeCentre(browser) {
 }
 
 // Chartway Arena scraper
-
 async function scrapeChartway(browser) {
-    const page = await browser.newPage();
+    const context = await browser.newContext({
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        locale: 'en-US',
+        viewport: { width: 1280, height: 800 },
+        extraHTTPHeaders: {
+            'Accept-Language': 'en-US,en;q=0.9'
+        }
+    });
+    const page = await context.newPage();
     const venueData = [];
     try {
-        await page.goto('https://www.chartwayarena.com/events', { waitUntil: 'domcontentloaded', timeout: 30000 });
-        console.log(`\nScraping Chartway Arena...`);
-
-        try {
-            const cookieBtn = page.getByRole('button', { name: 'Accept All Cookies' });
-            if (await cookieBtn.isVisible({ timeout: 5000 })) {
-                await cookieBtn.click();
-                await page.waitForTimeout(1000);
+        // Retry once with a short pause in case of a brief 403/429 blip
+        for (let attempt = 1; attempt <= 2; attempt++) {
+            try {
+                const res = await page.goto('https://www.chartwayarena.com/events', { waitUntil: 'domcontentloaded', timeout: 30000 });
+                if (res && res.status() >= 400) {
+                    throw new Error(`HTTP ${res.status()}`);
+                }
+                break;
+            } catch (e) {
+                if (attempt === 2) throw e;
+                console.log(`Chartway attempt ${attempt} failed (${e.message}), retrying in 3s...`);
+                await page.waitForTimeout(3000);
             }
-        } catch (e) {}
-
-        const moreBtn = page.locator('#loadMoreEvents');
-        while (await moreBtn.isVisible()) {
-            await moreBtn.click();
-            await page.waitForTimeout(1000);
         }
 
-        const urls = await page.evaluate(() => {
-            return Array.from(document.querySelectorAll('.eventItem .thumb a')).map(a => a.href);
-        });
+        console.log(`\nScraping Chartway Arena...`);
 
-        console.log(`Found ${urls.length} Chartway events. Starting parsing...`);
-        const today = new Date().toISOString().split('T')[0];
+        // Click #loadMoreEvents until card count stops growing
+        let prevCount = 0;
+        for (let i = 0; i < 15; i++) {
+            const cardsNow = await page.locator('.eventItem, .entry, article').count();
+            const loadMoreBtn = page.locator('#loadMoreEvents');
+            const isVisible = await loadMoreBtn.isVisible().catch(() => false);
+            const isDisabled = isVisible ? await loadMoreBtn.getAttribute('disabled').catch(() => null) : true;
 
-        for (const url of urls) {
+            if (!isVisible || isDisabled || (i > 0 && cardsNow === prevCount)) break;
+
+            prevCount = cardsNow;
+            await loadMoreBtn.scrollIntoViewIfNeeded().catch(() => {});
+            await loadMoreBtn.click().catch(() => {});
+            await page.waitForTimeout(2000);
+        }
+
+        const cards = await page.locator('.eventItem, .entry, article').all();
+        console.log(`Found ${cards.length} Chartway event cards.`);
+
+        const seen = new Set();
+
+        for (const card of cards) {
             try {
-                await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20000 });
-
-                const titleLoc = page.locator('h1.title, h1').first();
+                const titleLoc = card.locator('h3.title a').first();
                 if (await titleLoc.count() === 0) continue;
-                const title = await titleLoc.innerText();
 
-                let cleanDate = "TBA";
-                let eventTime = "TBA";
+                const eventTitle = (await titleLoc.innerText()).trim();
+                const detailHref = (await titleLoc.getAttribute('href')) || '';
+                const detailUrl = detailHref.startsWith('http')
+                    ? detailHref
+                    : `https://www.chartwayarena.com${detailHref}`;
 
-                const showingsDateLoc = page.locator('.showings_date').first();
-                if (await showingsDateLoc.count() > 0) {
-                    const ariaLabel = await showingsDateLoc.getAttribute('aria-label') || "";
-                    const yearMatch = ariaLabel.match(/\d{4}/);
-                    const dynamicYear = yearMatch ? yearMatch[0] : '';
+                const month = (await card.locator('.info .m-date__month, .m-date__month').first().innerText().catch(() => '')).replace('.', '').trim();
+                const day = (await card.locator('.info .m-date__day, .m-date__day').first().innerText().catch(() => '')).trim();
+                const yearRaw = (await card.locator('.info .m-date__year, .m-date__year').first().innerText().catch(() => '')).trim();
+                const yearMatch = yearRaw.match(/\d{4}/);
+                const year = yearMatch ? yearMatch[0] : '';
 
-                    const monthLoc = showingsDateLoc.locator('.m-date__month').first();
-                    const dayLoc = showingsDateLoc.locator('.m-date__day').first();
-                    const month = (await monthLoc.count() > 0) ? await monthLoc.innerText() : "";
-                    const day = (await dayLoc.count() > 0) ? await dayLoc.innerText() : "";
-
-                    if (month && day) cleanDate = formatDate(`${month} ${day} ${dynamicYear || yearForText(`${month} ${day}`)}`);
-
-                    const hourLoc = showingsDateLoc.locator('.m-date__hour').first();
-                    if (await hourLoc.count() > 0) {
-                        const rawHour = await hourLoc.innerText();
-                        eventTime = rawHour.replace('@', '').trim();
+                let dateStr = '';
+                if (month && day && year) {
+                    const parsed = new Date(`${month} ${day}, ${year}`);
+                    if (!isNaN(parsed)) {
+                        dateStr = parsed.toISOString().slice(0, 10);
                     }
                 }
 
-                if (cleanDate !== "TBA" && cleanDate < today) continue;
+                let rawTime = (await card.locator('.meta .start').first().innerText().catch(() => '')).trim();
+                if (!rawTime) {
+                    rawTime = (await card.locator('.meta .time').first().innerText().catch(() => '')).trim();
+                }
 
-                const descLoc = page.locator('.description_inner').first();
-                const description = (await descLoc.count() > 0) ? await descLoc.innerText() : "";
+                let timeStr = '';
+                const tMatch = rawTime.match(/(\d{1,2})(?::(\d{2}))?\s*(AM|PM)/i);
+                if (tMatch) {
+                    const [, hr, min = '00', ampm] = tMatch;
+                    timeStr = `${hr}:${min}${ampm.toUpperCase()}`;
+                }
+
+                const key = `${eventTitle}|${dateStr}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+
+                const eventType = categorizeChartway(eventTitle);
+                console.log(`Pulling ${eventTitle} (${dateStr} ${timeStr || '-'}) as ${eventType}`);
 
                 venueData.push({
-                    venue: 'Old Dominion - Chartway Arena',
-                    title: title.trim(),
-                    date: cleanDate,
-                    time: formatTime(eventTime),
-                    type: categorizeChartway(title + " " + description)
+                    title: eventTitle,
+                    date: dateStr,
+                    time: timeStr,
+                    type: eventType,
+                    url: detailUrl
                 });
-
-                console.log(`Pulling ${title.trim()} [${cleanDate}]`);
-            } catch (err) { console.log(`Failed on ${url}: ${err.message.substring(0, 45)}`); }
+            } catch (e) {
+                console.log(`Error parsing Chartway card: ${e.message}`);
+            }
         }
-    } catch (e) { console.log(`Chartway failed: ${e.message}`); }
-    await page.close();
+    } finally {
+        await context.close();
+    }
     return venueData;
 }
+      
 
 // Reads a kickoff time out of the text of a schedule card's time label. Returns "7:30PM", "TBA", or "" when the text is not a time.
 //   "6:30 PM CST" -> 6:30PM    "TBA" / "Time TBD" -> TBA    "Noon" -> 12:00PM
@@ -1348,127 +1477,101 @@ function parseFaurotCardText(raw) {
     return { date: dm ? `${dm[1]} ${dm[2]}` : '', time: tm ? (/^tb[ad]$/i.test(tm[1]) ? 'TBA' : tm[1]) : '', opponent };
 }
 
+// Faurot Field Main Function
 async function scrapeFaurotField(browser) {
-    const page = await browser.newPage();
+    let context;
     const venueData = [];
-    const seen = new Set();
-    const skipped = { notHome: 0, noOpponent: 0, past: 0 };
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
     try {
-        console.log(`\n🚀 Scraping Faurot Field (Mizzou Football)...`);
-        await setupTranscendKiller(page);
+        const opened = await openWithRetry(browser, 'https://mutigers.com/sports/football/schedule', 3000);
+        context = opened.context;
+        const page = opened.page;
+        console.log(`\nScraping Faurot Field (Mizzou Football)...`);
 
-        // The site has two address styles for a season's schedule; use whichever one shows game cards.
-        const season = currentSeasonStart();
-        const urls = [
-            `https://mutigers.com/sports/football/schedule/${season}`,
-            `https://mutigers.com/sports/football/schedule/season/${season}`
-        ];
-        const cardSelector = '.schedule-event-item__top, .schedule-event-item';
-        let gameCards = [];
-        for (const url of urls) {
-            try {
-                await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
-                await page.waitForSelector(cardSelector, { timeout: 15000 });
-                gameCards = await page.locator(cardSelector).all();
-                if (gameCards.length > 0) { console.log(`🌐 Using ${url}`); break; }
-            } catch (e) { console.log(`   (no game cards found at ${url}: ${e.message.split('\n')[0].substring(0, 80)})`); }
+        await page.waitForSelector('.schedule-default-event', { timeout: 15000 }).catch(() => {});
+
+        const rows = await page.evaluate(() => {
+            const dateRe = /(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),?\s+([A-Za-z]{3,9})\s+(\d{1,2})/i;
+            const timeRe = /(\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?))/i;
+
+            // Count how many .schedule-default-event cards live inside an element.
+            // Only read text from containers that hold EXACTLY 1 game card.
+            return Array.from(document.querySelectorAll('.schedule-default-event')).map(card => {
+                const venueText = (card.querySelector('.schedule-default-event__venue')?.innerText || '').trim();
+                const locText = (card.querySelector('.schedule-event-location')?.innerText || '').trim();
+                const opponent = (card.querySelector('.schedule-default-event__opponent-name')?.innerText || '').trim();
+
+                let rowText = '';
+                let el = card;
+                while (el && el !== document.body) {
+                    if (el.querySelectorAll('.schedule-default-event').length > 1) break;
+                    const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                    if (dateRe.test(txt)) {
+                        rowText = txt;
+                        break;
+                    }
+                    el = el.parentElement;
+                }
+
+                const dm = rowText.match(dateRe);
+                const tm = rowText.match(timeRe);
+
+                return {
+                    venueText,
+                    locText,
+                    opponent,
+                    dateMatch: dm ? [dm[1], dm[2]] : null,
+                    timeMatch: tm ? tm[1] : null,
+                    isFinal: /\bFINAL\b/i.test(rowText)
+                };
+            });
+        });
+
+        console.log(`Found ${rows.length} total Mizzou Football schedule rows.`);
+
+        const seen = new Set();
+        const now = new Date();
+        const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        const todayStr = today.toISOString().slice(0, 10);
+
+        for (const r of rows) {
+            const isHome = /memorial stadium|faurot/i.test(r.venueText) || /columbia/i.test(r.locText);
+            if (!isHome || !r.opponent || !r.dateMatch) continue;
+            if (r.isFinal) continue;
+
+            const [month, day] = r.dateMatch;
+            let parsed = new Date(`${month} ${day}, ${now.getFullYear()}`);
+            if (isNaN(parsed)) continue;
+
+            const dateStr = parsed.toISOString().slice(0, 10);
+            if (dateStr < todayStr) continue;
+
+            const timeStr = r.timeMatch
+                ? r.timeMatch.replace(/\./g, '').replace(/\s+/g, '').toUpperCase()
+                : 'TBA';
+
+            const title = `Mizzou vs. ${r.opponent}`;
+            const key = `${title}|${dateStr}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+
+            venueData.push({
+                venue: 'Faurot Field',
+                title,
+                date: dateStr,
+                time: timeStr,
+                type: 'NCAA Football'
+            });
+            console.log(`Pulling: ${title} (${dateStr} ${timeStr}) as NCAA Football`);
         }
-        console.log(`📋 Found ${gameCards.length} game cards. Filtering for Faurot Field home games...`);
-
-        let shown = 0;
-        for (const card of gameCards) {
-            try {
-                const cardRaw = await card.innerText().catch(() => '');
-                if (shown < 3) { shown++; console.log(`   🔬 card text: ${cardRaw.replace(/\s*\n\s*/g, ' | ').substring(0, 220)}`); }
-                const cardText = cardRaw.toUpperCase();
-
-                const venueTypeLoc = card.locator('.schedule-event-date__venue-label').first();
-                const venueNameLoc = card.locator('.schedule-event-item__venue, .schedule-default-event__venue').first();
-                const locationLoc = card.locator('.schedule-event-item__location, .schedule-event-location').first();
-
-                const venueType = (await venueTypeLoc.count() > 0) ? await venueTypeLoc.innerText() : "";
-                const venueName = (await venueNameLoc.count() > 0) ? await venueNameLoc.innerText() : "";
-                const locationText = (await locationLoc.count() > 0) ? await locationLoc.innerText() : "";
-                const fullLocation = `${venueType} ${venueName} ${locationText}`.toUpperCase();
-
-                const faurotText = /MEMORIAL\s*STADIUM|FAUROT/;
-                const isHomeGame = fullLocation.includes('HOME') ||
-                                   faurotText.test(fullLocation) ||
-                                   /COLUMBIA,?\s*MO/.test(fullLocation) ||   // "Columbia, Mo." - but not Columbia, S.C. (an away game)
-                                   faurotText.test(cardText);
-                console.log(`   · "${venueType.trim()}" | "${venueName.trim()}" | "${locationText.trim()}" -> ${isHomeGame ? 'Faurot Field home game' : 'not a Faurot Field home game, skipped'}`);
-                if (!isHomeGame) { skipped.notHome++; continue; }
-
-                const fromText = parseFaurotCardText(cardRaw);
-
-                const opponentLoc = card.locator('.schedule-default-event__opponent-name').first();
-                let opponent = "";
-                if (await opponentLoc.count() > 0) {
-                    opponent = await opponentLoc.innerText();
-                } else {
-                    const fallbackNameLoc = card.locator('.schedule-default-event__name').first();
-                    if (await fallbackNameLoc.count() > 0) opponent = await fallbackNameLoc.innerText();
-                }
-                if (!opponent.trim()) opponent = fromText.opponent;
-                if (!opponent.trim()) { skipped.noOpponent++; console.log('   ⚠️ home game, but no opponent name was found on the card - skipped'); continue; }
-
-                const dateLoc = card.locator('.schedule-event-date__month-day').first();
-                let rawDate = (await dateLoc.count() > 0) ? await dateLoc.innerText() : "";
-                if (!rawDate.trim()) rawDate = fromText.date;
-
-                // The kickoff time is in .schedule-event-item-result__label. If that label is there, it is the answer:
-                // "TBA" stays TBA (nothing else on the card is allowed to override it), and a window such as
-                // "AFTERNOON (2:30-3:30 PM)" gives its start. The rest of the card is only searched when there is no label at all.
-                let rawTime = "";
-                const labelLoc = card.locator('.schedule-event-item-result__label');
-                const labelText = (await labelLoc.count() > 0) ? (await labelLoc.first().innerText()).trim() : "";
-                if (labelText) {
-                    rawTime = parseKickoff(labelText) || "TBA";
-                } else {
-                    const dtLoc = card.locator('.schedule-event-date__time');
-                    const n = await dtLoc.count();
-                    for (let i = 0; i < n && !rawTime; i++) rawTime = parseKickoff((await dtLoc.nth(i).innerText()).trim());
-                    if (!rawTime) rawTime = parseKickoff(fromText.time) || "TBA";
-                }
-                console.log(`   ⏰ time label: "${labelText}" -> ${rawTime}`);
-
-                const cleanDate = formatDate(`${rawDate} ${yearForText(rawDate)}`);
-                const cleanTime = formatTime(rawTime);
-
-                const eventDate = new Date(cleanDate);
-                if (cleanDate !== 'TBA' && eventDate < today) {
-                    skipped.past++;
-                    continue;
-                }
-
-                // Keep the site's own capitalisation ("Kentucky", "Texas A&M"); only repair an all-caps name.
-                let oppName = opponent.replace(/\s+/g, ' ').trim();
-                if (oppName === oppName.toUpperCase()) oppName = oppName.replace(/[A-Za-z']{4,}/g, (w) => w[0] + w.slice(1).toLowerCase());
-                const finalTitle = `Missouri vs ${oppName}`;
-                const key = `${finalTitle}|${cleanDate}|${cleanTime}`;
-                if (seen.has(key)) continue;   // the card selector can match a game's inner and outer element
-                seen.add(key);
-
-                venueData.push({
-                    venue: 'Mizzou: Faurot Field',
-                    title: finalTitle,
-                    date: cleanDate,
-                    time: cleanTime,
-                    type: 'NCAA Football'
-                });
-
-                console.log(`✅ Kept: ${finalTitle} on ${cleanDate} at ${cleanTime}`);
-            } catch (err) { console.log(`Error processing Faurot card: ${err.message.substring(0, 45)}`); }
-        }
-        console.log(`📊 Faurot Field: ${gameCards.length} cards read - kept ${venueData.length}, skipped ${skipped.notHome} not home games, ${skipped.noOpponent} without an opponent name, ${skipped.past} already played`);
-    } catch (e) { console.log(`❌ Faurot Field failed: ${e.message}`); console.log(`   page it was on: ${page.url()}`); }
-    await page.close();
+    } catch (e) {
+        console.log(`Faurot Field failed: ${e.message}`);
+    } finally {
+        if (context) await context.close();
+    }
     return venueData;
 }
-
+  
+// TQL Main Function
 async function scrapeTQL(browser) {
     const page = await browser.newPage();
     const today = new Date().toISOString().split('T')[0];
