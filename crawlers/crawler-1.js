@@ -862,7 +862,8 @@ async function scrapeKFC(browser) {
 
         try {
             const loadMoreBtn = page.locator('#loadMoreEvents');
-            while (await loadMoreBtn.isVisible()) {
+            await loadMoreBtn.waitFor({ state: 'visible', timeout: 5000 });
+            while (await loadMoreBtn.isVisible() && !(await loadMoreBtn.getAttribute('disabled'))) {
                 await loadMoreBtn.scrollIntoViewIfNeeded();
                 await loadMoreBtn.click();
                 await page.waitForTimeout(1500);
@@ -946,81 +947,130 @@ async function scrapeKFC(browser) {
 }
 
 // Amerant Bank Arena Main Function
+async function getPanthersHomeTimes() {
+    const timeMap = {};
+    try {
+        const res = await fetch('https://api-web.nhle.com/v1/club-schedule-season/FLA/20262027');
+        if (!res.ok) return timeMap;
+        const data = await res.json();
+        for (const g of data.games || []) {
+            if (g.homeTeam?.abbrev !== 'FLA' || !g.gameDate || !g.startTimeUTC) continue;
+            const dt = new Date(g.startTimeUTC);
+            const t = dt.toLocaleTimeString('en-US', {
+                timeZone: 'America/New_York',
+                hour: 'numeric',
+                minute: '2-digit',
+                hour12: true
+            }).replace(' ', '');
+            timeMap[g.gameDate] = t; // e.g. '2026-12-28': '7:00PM'
+        }
+    } catch (e) {
+        console.log(`Could not fetch NHL schedule times: ${e.message}`);
+    }
+    return timeMap;
+}
+
 async function scrapeAmerant(browser) {
     const page = await browser.newPage();
     const venueData = [];
     try {
+        const nhlTimes = await getPanthersHomeTimes();
+
         await page.goto('https://www.amerantbankarena.com/events', { waitUntil: 'domcontentloaded', timeout: 30000 });
         console.log(`\nScraping Amerant Bank Arena...`);
 
-        try {
+        // Click #loadMoreEvents until card count stops growing
+        let prevCount = 0;
+        for (let i = 0; i < 10; i++) {
+            const cardsNow = await page.locator('.eventItem, .entry, article').count();
             const loadMoreBtn = page.locator('#loadMoreEvents');
-            while (await loadMoreBtn.isVisible() && !(await loadMoreBtn.getAttribute('disabled'))) {
-                await loadMoreBtn.scrollIntoViewIfNeeded();
-                await loadMoreBtn.click();
-                await page.waitForTimeout(1500);
-            }
-        } catch (e) {}
+            const isVisible = await loadMoreBtn.isVisible().catch(() => false);
+            const isDisabled = isVisible ? await loadMoreBtn.getAttribute('disabled').catch(() => null) : true;
 
-        const eventLinks = await page.locator('h3.title a').all();
-        const urlsToVisit = [];
-        for (const link of eventLinks) {
-            const href = await link.getAttribute('href');
-            if (href) urlsToVisit.push(href.startsWith('http') ? href : `https://www.amerantbankarena.com${href}`);
+            if (!isVisible || isDisabled || (i > 0 && cardsNow === prevCount)) break;
+
+            prevCount = cardsNow;
+            await loadMoreBtn.scrollIntoViewIfNeeded().catch(() => {});
+            await loadMoreBtn.click().catch(() => {});
+            await page.waitForTimeout(2000);
         }
 
-        const uniqueUrls = [...new Set(urlsToVisit)].filter(url => url.includes('/events/detail/'));
-        console.log(`Found ${uniqueUrls.length} Amerant events. Scraping...`);
+        const cards = await page.locator('.eventItem, .entry, article').all();
+        console.log(`Found ${cards.length} Amerant event cards.`);
 
-        for (const detailUrl of uniqueUrls) {
+        const seen = new Set();
+        const now = new Date();
+        const nowYear = now.getFullYear();
+
+        for (const card of cards) {
             try {
-                await page.goto(detailUrl, { waitUntil: 'domcontentloaded', timeout: 20000 });
-                const titleLoc = page.locator('h1.title, h1').first();
-                const eventTitle = (await titleLoc.count() > 0) ? await titleLoc.innerText() : "Event";
+                const titleLoc = card.locator('h3.title a').first();
+                if (await titleLoc.count() === 0) continue;
 
-                try {
-                    const moreInfoBtn = page.locator('button.read-more');
-                    if (await moreInfoBtn.isVisible()) {
-                        await moreInfoBtn.click();
-                        await page.waitForTimeout(300);
-                    }
-                } catch (e) {}
+                const eventTitle = (await titleLoc.innerText()).trim();
+                const detailHref = await titleLoc.getAttribute('href') || '';
+                const detailUrl = detailHref.startsWith('http') ? detailHref : `https://www.amerantbankarena.com${detailHref}`;
 
-                const descLoc = page.locator('.description_inner');
-                const eventDescription = (await descLoc.count() > 0) ? await descLoc.textContent() : "";
-                const eventType = categorizeAmerant(eventTitle, eventDescription);
+                const ticketHref = await card.locator('a.tickets').first().getAttribute('href').catch(() => '') || '';
+                const month = (await card.locator('.m-date__month').first().innerText().catch(() => '')).trim();
+                const day = (await card.locator('.m-date__day').first().innerText().catch(() => '')).trim();
 
-                const showtimeItems = await page.locator('ul.list li.listItem, .showings_list li').all();
+                let dateStr = '';
+                let timeStr = '';
 
-                for (const show of showtimeItems) {
-                    const mLoc = show.locator('.m-date__month');
-                    const dLoc = show.locator('.m-date__day');
-                    const tLoc = show.locator('.time.cell, .time');
+                const sgConcert = ticketHref.match(/(\d{4})-(\d{2})-(\d{2})-(\d{1,2})(?:-(\d{2}))?-(am|pm)/i);
+                const sgSports = ticketHref.match(/\/(\d{2})-(\d{2})-(\d{4})-/);
 
-                    const month = (await mLoc.count() > 0) ? await mLoc.innerText() : "";
-                    const day = (await dLoc.count() > 0) ? await dLoc.innerText() : "";
-                    const time = (await tLoc.count() > 0) ? await tLoc.innerText() : "TBA";
-
-                    const rawDateString = (month && day) ? `${month.trim()} ${day.trim()}, ${yearForText(`${month} ${day}`)}` : await show.innerText();
-                    const { title, date, time: cleanTime } = normalizeData(`${rawDateString} ${time}`, eventTitle);
-                    const formattedDate = formatDate(date);
-
-                    venueData.push({
-                        venue: 'Amerant Bank Arena',
-                        title: title,
-                        date: formattedDate,
-                        time: formatTime(cleanTime),
-                        type: eventType
-                    });
+                if (sgConcert) {
+                    const [, , , , hr, min = '00', ampm] = sgConcert;
+                    timeStr = `${hr}:${min}${ampm.toUpperCase()}`;
                 }
-                console.log(`Pulling ${eventTitle} as ${eventType}`);
-            } catch (e) { console.log(`Error scraping Amerant detail: ${e.message.substring(0, 45)}`); }
+                
+                if (month && day) {
+                    let parsed = new Date(`${month} ${day}, ${nowYear}`);
+                    if (!isNaN(parsed)) {
+                        if (parsed < new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)) {
+                            parsed = new Date(`${month} ${day}, ${nowYear + 1}`);
+                        }
+                        dateStr = parsed.toISOString().slice(0, 10);
+                    }
+                } else if (sgConcert) {
+                    const [, y, m, d] = sgConcert;
+                    dateStr = `${y}-${m}-${d}`;
+                } else if (sgSports) {
+                    const [, m, d, y] = sgSports;
+                    dateStr = `${y}-${m}-${d}`;
+                }
+
+                // Fill in Panthers NHL start time from the NHL API map
+                if (!timeStr && dateStr && nhlTimes[dateStr]) {
+                    timeStr = nhlTimes[dateStr];
+                }
+
+                const key = `${eventTitle}|${dateStr}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+
+                const eventType = categorizeAmerant(eventTitle, ticketHref);
+                console.log(`Pulling ${eventTitle} (${dateStr} ${timeStr || '-'}) as ${eventType}`);
+
+                // Keep the exact same field names your crawler expects
+                venueData.push({
+                    title: eventTitle,
+                    date: dateStr,
+                    time: timeStr,
+                    type: eventType,
+                    url: detailUrl
+                });
+            } catch (e) {
+                console.log(`Error parsing Amerant card: ${e.message}`);
+            }
         }
-    } catch (e) { console.log(`Amerant failed: ${e.message}`); }
-    await page.close();
+    } finally {
+        await page.close();
+    }
     return venueData;
 }
-
 
 // Canada Life Centre Main Function
 function extractCanadaLifeMonth() {
