@@ -666,6 +666,7 @@ async function scrapeCapitalOne(browser) {
 
                 // Swap keys to match what the rest of your crawler expects
                 venueData.push({
+                	venue: 'Capital One Arena',
                     title: eventTitle,
                     date: dateStr,
                     time: timeStr,
@@ -1154,6 +1155,7 @@ async function scrapeAmerant(browser) {
 
                 // Keep the exact same field names your crawler expects
                 venueData.push({
+                	venue: 'Amerant Bank Arena',
                     title: eventTitle,
                     date: dateStr,
                     time: timeStr,
